@@ -12,8 +12,8 @@ TEST = SESSION == "test"
 SUFFIXES = [""]                                       # အခု live ၁ ခုတည်း
 # SUFFIXES = ["", " VIP", " VVIP"]                    # live ၃ ခု ပြန်လုပ်ချင်ရင် အပေါ်စာကြောင်းကိုဖျက်ပြီး ဒါကိုဖွင့်
 SESSIONS = [                                          # မြန်မာအချိန်
-    {"name": "morning", "label": "မနက်", "draw": "12:01 PM", "slot": "12:01", "start": "10:25", "end": "12:15", "clip": ("11:59", "12:02")},
-    {"name": "evening", "label": "ညနေ", "draw": "04:30 PM", "slot": "16:30", "start": "14:50", "end": "16:45", "clip": ("16:29", "16:32")},
+    {"name": "morning", "label": "မနက်", "draw": "12:01 PM", "slot": "12:01", "start": "10:30", "end": "12:15", "clip": ("11:59", "12:02")},
+    {"name": "evening", "label": "ညနေ", "draw": "04:30 PM", "slot": "16:30", "start": "14:30", "end": "16:45", "clip": ("16:29", "16:32")},
 ]
 PLAYLIST_TITLE = "2D Result {year}"                           # playlist နာမည် (နှစ်အလိုက်အလိုအလျောက်)
 CLIP_TITLE = "({date}) {label} ({draw}) 2D ရလဒ်"   # ဖြတ်ထားတဲ့ video ရဲ့ title အသစ်
@@ -21,6 +21,7 @@ DESCRIPTION = open(os.path.join(os.path.dirname(__file__), "description.txt"), e
 # -----------------------------
 CLIP_DESCRIPTION = DESCRIPTION
 UPLOAD_CLIP = os.environ.get("YT_UPLOAD_CLIP", "1") == "1"
+CLIP_MODE = os.environ.get("CLIP_MODE", "video")      # video = 11:59-12:02 clip တင် | off = clip မလုပ် (Shorts channel)
 BASE = os.path.dirname(os.path.abspath(__file__))
 REC_DIR = "/tmp/rec"                       # stream ကို ၁ မိနစ်စီ အပိုင်းလေးတွေအဖြစ် မှတ်တမ်းသိမ်း
 CLIPS_DIR = os.path.join(BASE, "clips")
@@ -94,9 +95,41 @@ def api(method, path, params=None, body=None, quiet=False):
             print("API error:", path, e.read().decode()[:500], flush=True)
         raise
 
+TAGS_FILE = os.path.join(BASE, "tags.txt")
+
+def load_tags(extra=()):
+    """tags.txt -> tag စာရင်း (ထပ်တာဖယ်၊ စုစုပေါင်း စာလုံး ၅၀၀ ထက် မကျော်)"""
+    tags, seen, total = [], set(), 0
+    try:
+        raw = open(TAGS_FILE, encoding="utf-8").read().splitlines()
+    except OSError:
+        raw = []
+    for t in [*raw, *extra]:
+        t = t.strip()
+        if not t or t.startswith("#") or t.lower() in seen:
+            continue
+        cost = len(t) + (2 if " " in t else 0) + 1        # space ပါရင် YouTube က quote ၂ ခုနဲ့ ရေတွက်
+        if total + cost > 500:
+            break
+        seen.add(t.lower()); tags.append(t); total += cost
+    return tags
+
+TAGS = load_tags()
+
+def set_video_tags(video_id, title, description, tags):
+    """broadcast ရဲ့ video မှာ tags ထည့် (liveBroadcasts က tags မလက်ခံလို့ videos.update သုံး)"""
+    if not tags:
+        return
+    try:
+        api("PUT", "videos", {"part": "snippet"}, {"id": video_id, "snippet": {
+            "title": title, "description": description, "categoryId": "24", "tags": tags}})
+        print(f"tags set ({len(tags)}):", video_id, flush=True)
+    except Exception as e:
+        print("tags failed (live ကို မထိခိုက်):", e, flush=True)
+
 def make_title(day, session, suffix):
     d = f"{day.day}.{day.month}.{day.year}"           # 6.10.2026 (သုညမပါ)
-    return f"({d}) {session['label']} ({session['draw']}) 2D3D Live တိုက်ရိုက်{suffix}"
+    return f"({d}) 2D3D Live - {session['label']}ပိုင်း ရလဒ်များ တိုက်ရိုက်ကြည့်ရှုရန်{suffix}"
 
 def create_broadcast(title):
     start = (datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -111,6 +144,7 @@ def create_broadcast(title):
         "status": {"privacyStatus": "private" if TEST else "public", "selfDeclaredMadeForKids": False},
         "contentDetails": {"enableAutoStart": True, "enableAutoStop": True}})
     api("POST", "liveBroadcasts/bind", {"id": br["id"], "part": "id,contentDetails", "streamId": st["id"]})
+    set_video_tags(br["id"], title, DESCRIPTION, TAGS)
     info = st["cdn"]["ingestionInfo"]
     key = info["streamName"]
     print("::add-mask::" + key, flush=True)           # log ထဲ key မပေါ်စေရန်
@@ -166,9 +200,10 @@ def make_clip(w0, w1, out):
     print("clip saved:", out, flush=True)
     return out
 
-def upload_video(path, title, description, privacy):
+def upload_video(path, title, description, privacy, tags=None):
     size = os.path.getsize(path)
-    meta = {"snippet": {"title": title, "description": description, "categoryId": "24"},
+    tags = TAGS if tags is None else tags
+    meta = {"snippet": {"title": title, "description": description, "categoryId": "24", "tags": tags},
             "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False}}
     req = urllib.request.Request(
         "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
@@ -218,6 +253,8 @@ def add_to_playlist(video_id, title, privacy):
         print("playlist failed:", e, flush=True)
 
 def clip_and_upload(s, day, run_start):
+    if CLIP_MODE == "off":
+        return
     if TEST:
         w0 = run_start + timedelta(seconds=60); w1 = w0 + timedelta(seconds=120)
     elif s.get("clip"):
@@ -328,7 +365,8 @@ def run_session(s, day):
 
     shutil.rmtree(REC_DIR, ignore_errors=True); os.makedirs(REC_DIR)
     outs = [f"[f=flv:onfail=ignore]{b['url']}" for b in broadcasts]
-    outs.append(f"[f=segment:segment_time=60:segment_format=mpegts:strftime=1:reset_timestamps=1:onfail=ignore]{REC_DIR}/%Y%m%d_%H%M%S.ts")
+    if CLIP_MODE != "off":
+        outs.append(f"[f=segment:segment_time=60:segment_format=mpegts:strftime=1:reset_timestamps=1:onfail=ignore]{REC_DIR}/%Y%m%d_%H%M%S.ts")
     tee = "|".join(outs)
     run_start = datetime.now(timezone.utc)
     audio = audio_input()
